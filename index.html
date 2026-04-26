@@ -1,0 +1,623 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Notes - Apple Style</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script>
+      tailwind.config = { darkMode: "class" };
+    </script>
+    <script crossorigin src="https://unpkg.com/react@18/umd/react.development.js"></script>
+    <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.development.js"></script>
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+    <style>
+      body {
+        font-family: "SF Pro Text", "SF Pro Display", Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      }
+      .editor h1 { font-size: 1.6rem; font-weight: 700; margin: 0.7rem 0; }
+      .editor h2 { font-size: 1.25rem; font-weight: 600; margin: 0.6rem 0; }
+      .editor ul { list-style: disc; padding-left: 1.4rem; margin: 0.5rem 0; }
+      .editor ol { list-style: decimal; padding-left: 1.4rem; margin: 0.5rem 0; }
+      .editor p { margin: 0.45rem 0; line-height: 1.5; }
+      .editor img { max-width: 100%; height: auto; border-radius: 6px; display: block; margin: 0.5rem 0; }
+      .editor:empty:before {
+        content: "Start writing...";
+        color: #9ca3af;
+      }
+      .dark .editor:empty:before {
+        color: #64748b;
+      }
+    </style>
+    <script>
+      try {
+        if (localStorage.getItem("apple-notes-theme") === "dark") {
+          document.documentElement.classList.add("dark");
+        }
+      } catch (e) {}
+    </script>
+  </head>
+  <body class="bg-sky-50 text-gray-800 dark:bg-slate-950 dark:text-slate-100">
+    <div id="root"></div>
+
+    <script type="text/babel">
+      const { useEffect, useMemo, useRef, useState } = React;
+
+      const initialNotes = [
+        {
+          id: crypto.randomUUID(),
+          title: "Meeting Recap",
+          preview: "Roadmap priorities, hiring timeline, and launch checklist.",
+          content: "<h1>Meeting Recap</h1><p>Roadmap priorities for Q3 with launch checklist.</p>",
+          folder: "Work",
+          tags: ["#planning", "#team"],
+          pinned: true,
+          updatedAt: Date.now() - 1000 * 60 * 60,
+        },
+        {
+          id: crypto.randomUUID(),
+          title: "Weekend Ideas",
+          preview: "Try new coffee place, finish reading Atomic Habits.",
+          content: "<h2>Weekend Ideas</h2><ul><li>Try a new coffee place</li><li>Finish reading</li></ul>",
+          folder: "Personal",
+          tags: ["#idea"],
+          pinned: false,
+          updatedAt: Date.now() - 1000 * 60 * 10,
+        },
+      ];
+
+      const THEME_KEY = "apple-notes-theme";
+      const folders = ["All Notes", "Work", "Personal", "Projects", "Archive", "Trash"];
+      const toolbarButtons = [
+        { id: "bold", label: "B", cmd: "bold", className: "font-bold" },
+        { id: "italic", label: "I", cmd: "italic", className: "italic" },
+        { id: "underline", label: "U", cmd: "underline", className: "underline" },
+        { id: "h1", label: "H1", cmd: "formatBlock", value: "h1" },
+        { id: "h2", label: "H2", cmd: "formatBlock", value: "h2" },
+        { id: "ul", label: "• List", cmd: "insertUnorderedList" },
+        { id: "ol", label: "1. List", cmd: "insertOrderedList" },
+      ];
+
+      function deriveTitlePreviewFromHtml(html) {
+        const plain = (html || "")
+          .replace(/<br\s*\/?>/gi, "\n")
+          .replace(/<\/(p|div|h1|h2|h3|li)>/gi, "\n")
+          .replace(/<[^>]*>/g, " ")
+          .replace(/\r/g, "");
+        const lines = plain
+          .split("\n")
+          .map((line) => line.trim())
+          .filter(Boolean);
+        const title = (lines[0] || "Untitled").slice(0, 60);
+        const bodyText = lines.slice(1).join(" ").replace(/\s+/g, " ").trim();
+        const preview = (bodyText || "Empty note").slice(0, 95);
+        return { title, preview };
+      }
+
+      function App() {
+        const [notes, setNotes] = useState(() => {
+          const saved = localStorage.getItem("apple-notes-react");
+          return saved ? JSON.parse(saved) : initialNotes;
+        });
+        const [activeFolder, setActiveFolder] = useState("All Notes");
+        const [search, setSearch] = useState("");
+        const [selectedId, setSelectedId] = useState(notes[0]?.id ?? null);
+        const [viewCompact, setViewCompact] = useState(false);
+        const [darkMode, setDarkMode] = useState(() => {
+          try {
+            return localStorage.getItem(THEME_KEY) === "dark";
+          } catch {
+            return false;
+          }
+        });
+        const editorRef = useRef(null);
+        const notesRef = useRef(notes);
+        notesRef.current = notes;
+        const selectedIdRef = useRef(selectedId);
+        selectedIdRef.current = selectedId;
+        const historyMapRef = useRef(new Map());
+        const burstSnapshotRef = useRef(null);
+        const historyTimerRef = useRef(null);
+        const createNoteRef = useRef(() => {});
+        const trashNoteRef = useRef(() => {});
+        const undoRef = useRef(() => {});
+        const redoRef = useRef(() => {});
+
+        const ensureHistory = (noteId) => {
+          if (!historyMapRef.current.has(noteId)) {
+            historyMapRef.current.set(noteId, { past: [], future: [] });
+          }
+          return historyMapRef.current.get(noteId);
+        };
+
+        const finalizeBurstSnapshot = () => {
+          const burst = burstSnapshotRef.current;
+          burstSnapshotRef.current = null;
+          if (!burst) return;
+          const h = ensureHistory(burst.noteId);
+          const last = h.past[h.past.length - 1];
+          if (!last || last.content !== burst.snapshot.content) {
+            h.past.push(burst.snapshot);
+            if (h.past.length > 80) h.past.shift();
+            h.future = [];
+          }
+        };
+
+        const flushBurstHistoryCommit = () => {
+          if (historyTimerRef.current) {
+            clearTimeout(historyTimerRef.current);
+            historyTimerRef.current = null;
+          }
+          finalizeBurstSnapshot();
+        };
+
+        const scheduleBurstCommit = () => {
+          if (historyTimerRef.current) clearTimeout(historyTimerRef.current);
+          historyTimerRef.current = setTimeout(() => {
+            historyTimerRef.current = null;
+            finalizeBurstSnapshot();
+          }, 350);
+        };
+
+        const pushHistorySnapshotNow = (noteId) => {
+          const n = notesRef.current.find((x) => x.id === noteId);
+          if (!n) return;
+          const snapshot = { content: n.content, title: n.title, preview: n.preview };
+          const h = ensureHistory(noteId);
+          const last = h.past[h.past.length - 1];
+          if (!last || last.content !== snapshot.content) {
+            h.past.push(snapshot);
+            if (h.past.length > 80) h.past.shift();
+            h.future = [];
+          }
+        };
+
+        useEffect(() => {
+          try {
+            localStorage.setItem(THEME_KEY, darkMode ? "dark" : "light");
+            document.documentElement.classList.toggle("dark", darkMode);
+          } catch (e) {}
+        }, [darkMode]);
+
+        const flushNotesToStorage = () => {
+          try {
+            localStorage.setItem("apple-notes-react", JSON.stringify(notesRef.current));
+          } catch (e) {}
+        };
+
+        useEffect(() => {
+          const id = setTimeout(flushNotesToStorage, 2000);
+          return () => clearTimeout(id);
+        }, [notes]);
+
+        useEffect(() => {
+          const onHide = () => {
+            if (document.visibilityState === "hidden") flushNotesToStorage();
+          };
+          window.addEventListener("beforeunload", flushNotesToStorage);
+          document.addEventListener("visibilitychange", onHide);
+          return () => {
+            window.removeEventListener("beforeunload", flushNotesToStorage);
+            document.removeEventListener("visibilitychange", onHide);
+            flushNotesToStorage();
+          };
+        }, []);
+
+        const allTags = useMemo(() => {
+          const tagSet = new Set(notes.flatMap((n) => n.tags));
+          return Array.from(tagSet);
+        }, [notes]);
+
+        const filteredNotes = useMemo(() => {
+          const lower = search.trim().toLowerCase();
+          const byFolder = notes.filter((n) => {
+            if (activeFolder === "All Notes") return n.folder !== "Trash";
+            if (activeFolder === "Trash") return n.folder === "Trash";
+            return n.folder === activeFolder;
+          });
+          const bySearch = byFolder.filter((n) => {
+            const derived = deriveTitlePreviewFromHtml(n.content);
+            if (!lower) return true;
+            return (
+              derived.title.toLowerCase().includes(lower) ||
+              derived.preview.toLowerCase().includes(lower) ||
+              n.content.toLowerCase().includes(lower)
+            );
+          });
+          return [...bySearch].sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.updatedAt - a.updatedAt);
+        }, [notes, activeFolder, search]);
+
+        const selectedNote = filteredNotes.find((n) => n.id === selectedId) || filteredNotes[0] || null;
+
+        useEffect(() => {
+          if (selectedNote && selectedNote.id !== selectedId) setSelectedId(selectedNote.id);
+        }, [selectedNote, selectedId]);
+
+        useEffect(() => {
+          if (editorRef.current && selectedNote) {
+            if (editorRef.current.innerHTML !== selectedNote.content) {
+              editorRef.current.innerHTML = selectedNote.content;
+            }
+          }
+        }, [selectedNote?.id]);
+
+        useEffect(() => {
+          flushBurstHistoryCommit();
+        }, [selectedId]);
+
+        const createNote = () => {
+          const note = {
+            id: crypto.randomUUID(),
+            title: "New Note",
+            preview: "Start writing your thoughts...",
+            content: "<p></p>",
+            folder: activeFolder === "All Notes" || activeFolder === "Trash" ? "Personal" : activeFolder,
+            tags: [],
+            pinned: false,
+            updatedAt: Date.now(),
+          };
+          setNotes((prev) => [note, ...prev]);
+          setSelectedId(note.id);
+        };
+
+        const updateNote = (id, patch) => {
+          setNotes((prev) =>
+            prev.map((n) =>
+              n.id === id
+                ? {
+                    ...n,
+                    ...patch,
+                    updatedAt: Date.now(),
+                  }
+                : n,
+            ),
+          );
+        };
+
+        const onEditorInput = (event) => {
+          if (!selectedNote) return;
+          const id = selectedNote.id;
+          const prev = notesRef.current.find((n) => n.id === id);
+          if (!prev) return;
+          if (!burstSnapshotRef.current || burstSnapshotRef.current.noteId !== id) {
+            burstSnapshotRef.current = {
+              noteId: id,
+              snapshot: { content: prev.content, title: prev.title, preview: prev.preview },
+            };
+          }
+          scheduleBurstCommit();
+          const html = event.currentTarget.innerHTML;
+          const { title, preview } = deriveTitlePreviewFromHtml(html);
+          updateNote(id, { content: html, title, preview });
+        };
+
+        const readFileAsDataUrl = (file) =>
+          new Promise((resolve, reject) => {
+            const reader = new FileReader();
+            reader.onload = () => resolve(String(reader.result));
+            reader.onerror = () => reject(reader.error);
+            reader.readAsDataURL(file);
+          });
+
+        const insertHtmlAtCaret = (html) => {
+          const el = editorRef.current;
+          if (!el) return;
+          el.focus();
+          const sel = window.getSelection();
+          if (!sel || !sel.rangeCount) {
+            el.insertAdjacentHTML("beforeend", html);
+            return;
+          }
+          const range = sel.getRangeAt(0);
+          if (!el.contains(range.commonAncestorContainer)) {
+            el.insertAdjacentHTML("beforeend", html);
+            return;
+          }
+          range.deleteContents();
+          const frag = range.createContextualFragment(html);
+          range.insertNode(frag);
+          range.collapse(false);
+          sel.removeAllRanges();
+          sel.addRange(range);
+        };
+
+        const onEditorDragOver = (e) => {
+          if (e.dataTransfer?.types?.includes("Files")) e.preventDefault();
+        };
+
+        const onEditorDrop = async (e) => {
+          if (!selectedNote || !editorRef.current) return;
+          const files = e.dataTransfer?.files ? Array.from(e.dataTransfer.files) : [];
+          const images = files.filter((f) => f.type.startsWith("image/"));
+          if (!images.length) return;
+          e.preventDefault();
+          flushBurstHistoryCommit();
+          pushHistorySnapshotNow(selectedNote.id);
+          for (const file of images) {
+            try {
+              const dataUrl = await readFileAsDataUrl(file);
+              insertHtmlAtCaret(`<p><img src="${dataUrl}" alt="" /></p>`);
+            } catch (err) {
+              console.error(err);
+            }
+          }
+          onEditorInput({ currentTarget: editorRef.current });
+        };
+
+        const applyFormat = (cmd, value) => {
+          if (!selectedNote) return;
+          flushBurstHistoryCommit();
+          pushHistorySnapshotNow(selectedNote.id);
+          editorRef.current?.focus();
+          document.execCommand(cmd, false, value || null);
+          if (editorRef.current) {
+            onEditorInput({ currentTarget: editorRef.current });
+          }
+        };
+
+        const togglePin = () => {
+          if (!selectedNote) return;
+          updateNote(selectedNote.id, { pinned: !selectedNote.pinned });
+        };
+
+        const trashSelectedNote = () => {
+          flushBurstHistoryCommit();
+          const id = selectedIdRef.current;
+          if (!id) return;
+          const current = notesRef.current.find((n) => n.id === id);
+          if (!current) return;
+          if (current.folder === "Trash") {
+            historyMapRef.current.delete(id);
+            setNotes((prev) => prev.filter((n) => n.id !== id));
+          } else {
+            setNotes((prev) =>
+              prev.map((n) => (n.id === id ? { ...n, folder: "Trash", updatedAt: Date.now() } : n)),
+            );
+          }
+        };
+
+        const performUndo = () => {
+          flushBurstHistoryCommit();
+          const id = selectedIdRef.current;
+          if (!id) return false;
+          const h = historyMapRef.current.get(id);
+          if (!h || !h.past.length) return false;
+          let applied = null;
+          setNotes((prev) => {
+            const cur = prev.find((n) => n.id === id);
+            if (!cur) return prev;
+            const snap = h.past.pop();
+            h.future.push({ content: cur.content, title: cur.title, preview: cur.preview });
+            applied = snap;
+            return prev.map((n) => (n.id === id ? { ...n, ...snap, updatedAt: Date.now() } : n));
+          });
+          if (applied) {
+            queueMicrotask(() => {
+              if (editorRef.current && selectedIdRef.current === id) {
+                editorRef.current.innerHTML = applied.content;
+              }
+            });
+          }
+          return Boolean(applied);
+        };
+
+        const performRedo = () => {
+          flushBurstHistoryCommit();
+          const id = selectedIdRef.current;
+          if (!id) return false;
+          const h = historyMapRef.current.get(id);
+          if (!h || !h.future.length) return false;
+          let applied = null;
+          setNotes((prev) => {
+            const cur = prev.find((n) => n.id === id);
+            if (!cur) return prev;
+            const snap = h.future.pop();
+            h.past.push({ content: cur.content, title: cur.title, preview: cur.preview });
+            applied = snap;
+            return prev.map((n) => (n.id === id ? { ...n, ...snap, updatedAt: Date.now() } : n));
+          });
+          if (applied) {
+            queueMicrotask(() => {
+              if (editorRef.current && selectedIdRef.current === id) {
+                editorRef.current.innerHTML = applied.content;
+              }
+            });
+          }
+          return Boolean(applied);
+        };
+
+        createNoteRef.current = createNote;
+        trashNoteRef.current = trashSelectedNote;
+        undoRef.current = performUndo;
+        redoRef.current = performRedo;
+
+        useEffect(() => {
+          const onKeyDown = (e) => {
+            const mod = e.metaKey || e.ctrlKey;
+            if (!mod || e.isComposing) return;
+            const target = e.target;
+            const inSearch =
+              target &&
+              (target.matches?.('input[type="search"]') ||
+                (typeof target.closest === "function" && target.closest('input[type="search"]')));
+
+            if ((e.key === "n" || e.key === "N") && !e.shiftKey) {
+              e.preventDefault();
+              createNoteRef.current();
+              return;
+            }
+
+            if (e.key === "Backspace" || e.key === "Delete") {
+              if (inSearch) return;
+              e.preventDefault();
+              trashNoteRef.current();
+              return;
+            }
+
+            if (e.key === "z" || e.key === "Z") {
+              if (inSearch) return;
+              const ok = e.shiftKey ? redoRef.current() : undoRef.current();
+              if (ok) e.preventDefault();
+              return;
+            }
+
+            if (e.key === "y" || e.key === "Y") {
+              if (inSearch) return;
+              if (redoRef.current()) e.preventDefault();
+            }
+          };
+          window.addEventListener("keydown", onKeyDown);
+          return () => window.removeEventListener("keydown", onKeyDown);
+        }, []);
+
+        return (
+          <div className="h-screen w-full p-3 md:p-4">
+            <div className="h-full w-full overflow-hidden rounded-2xl border border-sky-100 bg-white shadow-sm dark:border-slate-700 dark:bg-slate-900 dark:shadow-none">
+              <header className="flex items-center justify-between border-b border-sky-100 bg-sky-50/70 px-4 py-2.5 dark:border-slate-700 dark:bg-slate-800/80">
+                <div className="text-sm font-semibold text-gray-700 dark:text-slate-200">Notes</div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setDarkMode((d) => !d)}
+                    className="rounded-lg border border-sky-200 bg-white px-3 py-1.5 text-sm hover:bg-sky-50 dark:border-slate-600 dark:bg-slate-800 dark:hover:bg-slate-700"
+                    aria-pressed={darkMode}
+                    title={darkMode ? "Switch to light mode" : "Switch to dark mode"}
+                  >
+                    {darkMode ? "Light" : "Dark"}
+                  </button>
+                  <button
+                    onClick={createNote}
+                    className="rounded-lg border border-sky-200 bg-white px-3 py-1.5 text-sm hover:bg-sky-50 dark:border-slate-600 dark:bg-slate-800 dark:hover:bg-slate-700"
+                  >
+                    New Note
+                  </button>
+                  <input
+                    type="search"
+                    value={search}
+                    onChange={(e) => setSearch(e.target.value)}
+                    placeholder="Search notes…"
+                    aria-label="Search notes, filters the list"
+                    className="w-44 rounded-lg border border-sky-200 bg-white px-3 py-1.5 text-sm outline-none focus:ring-2 focus:ring-sky-200 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-100 dark:placeholder:text-slate-500 dark:focus:ring-slate-600"
+                  />
+                  <button
+                    onClick={() => setViewCompact((v) => !v)}
+                    className="rounded-lg border border-sky-200 bg-white px-3 py-1.5 text-sm hover:bg-sky-50 dark:border-slate-600 dark:bg-slate-800 dark:hover:bg-slate-700"
+                  >
+                    {viewCompact ? "Expanded" : "Compact"}
+                  </button>
+                </div>
+              </header>
+
+              <div className="grid h-[calc(100%-49px)] grid-cols-1 md:grid-cols-[240px_320px_1fr]">
+                <aside className="border-r border-sky-100 bg-sky-50/60 p-4 dark:border-slate-700 dark:bg-slate-800/50">
+                  <h2 className="mb-2 text-xs font-semibold uppercase tracking-wide text-gray-500 dark:text-slate-400">Folders</h2>
+                  <ul className="space-y-1.5">
+                    {folders.map((folder) => (
+                      <li key={folder}>
+                        <button
+                          onClick={() => setActiveFolder(folder)}
+                          className={`w-full rounded-lg px-2.5 py-1.5 text-left text-sm ${
+                            activeFolder === folder
+                              ? "bg-sky-100 text-sky-900 dark:bg-slate-700 dark:text-slate-100"
+                              : "text-gray-600 hover:bg-sky-50 dark:text-slate-300 dark:hover:bg-slate-700/60"
+                          }`}
+                        >
+                          {folder}
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                  <h2 className="mb-2 mt-6 text-xs font-semibold uppercase tracking-wide text-gray-500 dark:text-slate-400">Tags</h2>
+                  <div className="flex flex-wrap gap-2">
+                    {allTags.length ? (
+                      allTags.map((tag) => (
+                        <span key={tag} className="rounded-full border border-sky-200 bg-sky-50 px-2.5 py-1 text-xs text-sky-700 dark:border-slate-600 dark:bg-slate-800 dark:text-sky-300">
+                          {tag}
+                        </span>
+                      ))
+                    ) : (
+                      <span className="text-xs text-gray-400 dark:text-slate-500">No tags yet</span>
+                    )}
+                  </div>
+                </aside>
+
+                <section className="flex min-h-0 min-w-0 flex-col border-r border-sky-100 bg-white dark:border-slate-700 dark:bg-slate-900">
+                  <div className="shrink-0 border-b border-sky-100 px-3 py-2 text-xs text-gray-500 dark:border-slate-700 dark:text-slate-400">
+                    {search.trim()
+                      ? `${filteredNotes.length} match${filteredNotes.length === 1 ? "" : "es"} for “${search.trim()}”`
+                      : `${filteredNotes.length} note${filteredNotes.length === 1 ? "" : "s"}`}
+                  </div>
+                  <div className="min-h-0 flex-1 overflow-auto p-2">
+                    {filteredNotes.map((note) => (
+                      (() => {
+                        const derived = deriveTitlePreviewFromHtml(note.content);
+                        return (
+                      <button
+                        key={note.id}
+                        onClick={() => setSelectedId(note.id)}
+                        className={`mb-2 w-full rounded-xl border px-3 py-2 text-left ${
+                          note.id === selectedId
+                            ? "border-sky-200 bg-sky-50 dark:border-slate-600 dark:bg-slate-800"
+                            : "border-transparent bg-white hover:border-sky-100 hover:bg-sky-50/50 dark:bg-slate-900 dark:hover:border-slate-700 dark:hover:bg-slate-800/70"
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <p className="truncate text-sm font-semibold text-gray-800 dark:text-slate-100">{derived.title}</p>
+                          {note.pinned ? <span className="text-xs text-gray-500 dark:text-slate-400">📌</span> : null}
+                        </div>
+                        {!viewCompact && <p className="mt-1 line-clamp-2 text-xs text-gray-500 dark:text-slate-400">{derived.preview}</p>}
+                      </button>
+                        );
+                      })()
+                    ))}
+                    {!filteredNotes.length && (
+                      <div className="p-3 text-sm text-gray-400 dark:text-slate-500">No notes found for this folder/search.</div>
+                    )}
+                  </div>
+                </section>
+
+                <main className="flex min-w-0 flex-col bg-white dark:bg-slate-900">
+                  <div className="flex items-center gap-2 border-b border-sky-100 bg-sky-50/70 px-3 py-2 dark:border-slate-700 dark:bg-slate-800/80">
+                    {toolbarButtons.map((btn) => (
+                      <button
+                        key={btn.id}
+                        onClick={() => applyFormat(btn.cmd, btn.value)}
+                        className={`rounded-md border border-sky-200 bg-white px-2 py-1 text-xs hover:bg-sky-50 dark:border-slate-600 dark:bg-slate-800 dark:hover:bg-slate-700 ${btn.className || ""}`}
+                      >
+                        {btn.label}
+                      </button>
+                    ))}
+                    <button
+                      onClick={togglePin}
+                      className="ml-auto rounded-md border border-sky-200 bg-white px-2 py-1 text-xs hover:bg-sky-50 dark:border-slate-600 dark:bg-slate-800 dark:hover:bg-slate-700"
+                    >
+                      {selectedNote?.pinned ? "Unpin 📌" : "Pin 📌"}
+                    </button>
+                  </div>
+
+                  {selectedNote ? (
+                    <div className="min-h-0 flex-1 overflow-auto p-6 dark:bg-slate-900">
+                      <div
+                        ref={editorRef}
+                        contentEditable
+                        suppressContentEditableWarning
+                        onInput={onEditorInput}
+                        onDragOver={onEditorDragOver}
+                        onDrop={onEditorDrop}
+                        className="editor min-h-full rounded-xl border border-sky-100 bg-white p-4 text-[15px] text-gray-800 outline-none focus:border-sky-300 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-100 dark:focus:border-slate-500"
+                      />
+                    </div>
+                  ) : (
+                    <div className="grid flex-1 place-items-center text-sm text-gray-400 dark:text-slate-500">Select or create a note</div>
+                  )}
+                </main>
+              </div>
+            </div>
+          </div>
+        );
+      }
+
+      ReactDOM.createRoot(document.getElementById("root")).render(<App />);
+    </script>
+  </body>
+</html>
